@@ -18,6 +18,7 @@ from .read import (
     read_var_from_h5ads,
     read_obs_from_h5ads,
     read_obsm_from_h5ads,
+    read_layers_from_h5ads,
     construct_h5ad_path_df,
     assign_fp_int,
 )
@@ -257,6 +258,7 @@ class SprayData:
         metadata_chunk_size: Optional[int] = 50_000,
         existing_sam: Optional[pyspark.sql.DataFrame] = None,
         obsm_keys: Optional[Union[str, List[str]]] = None,
+        layer_keys: Optional[Union[str, List[str]]] = None,
     ):
         """ Read h5ad files into SprayData object 
 
@@ -302,6 +304,12 @@ class SprayData:
             keys that pass the guard. A list is an allowlist (verbatim names).
             Independent of ``from_raw``. Missing in one file is skipped; a
             requested key in no file warns. Values are stored as array<float>.
+        layer_keys: None (default) skips file layers. ``'all'`` reads CSR or
+            dense 2-D keys under ``/layers`` that pass the guard. A list is
+            an allowlist (verbatim names). Independent of ``from_raw``;
+            ``gene_idx`` is the file's top-level var, not raw. Missing in
+            one file is skipped; a requested key in no file warns. Does not
+            copy ``X`` or ``raw.X``.
         """
 
 
@@ -356,6 +364,23 @@ class SprayData:
                     warnings.warn(
                         'obsm_keys not found in any file: ' + ', '.join(missing)
                     )
+
+        layers = None
+        if layer_keys is not None and layer_keys != []:
+            layers = read_layers_from_h5ads(
+                spark,
+                df=listing,
+                force_partitioning=force_partitioning,
+                metadata_chunk_size=metadata_chunk_size,
+                layer_keys=layer_keys,
+            )
+            if isinstance(layer_keys, (list, tuple)):
+                found = {r.key for r in layers.select('key').distinct().collect()}
+                missing = [k for k in layer_keys if k not in found]
+                if missing:
+                    warnings.warn(
+                        'layer_keys not found in any file: ' + ', '.join(missing)
+                    )
         
         if ensembl_reference_df is not None:
             var = var.withColumnRenamed('gene_name','original_provided_gene_name')
@@ -384,6 +409,7 @@ class SprayData:
             var=var,
             obs=obs,
             obsm=obsm,
+            layers=layers,
             sam=sam,
             mode=mode
         )
