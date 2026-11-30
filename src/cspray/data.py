@@ -17,6 +17,7 @@ from .read import (
     read_expression_from_h5ads,
     read_var_from_h5ads,
     read_obs_from_h5ads,
+    read_obsm_from_h5ads,
     construct_h5ad_path_df,
     assign_fp_int,
 )
@@ -70,6 +71,10 @@ class SprayData:
         Gene/feature metadata.
     obs : pyspark.sql.DataFrame, optional
         Cell metadata.
+    obsm : pyspark.sql.DataFrame, optional
+        Per-cell embeddings from the file (UMAP, PCA, spatial, …). Empty
+        unless a reader filled it. Written with the other bronze tables
+        when it is a DataFrame.
     sam : pyspark.sql.DataFrame, optional
         Sample metadata.
     clu : pyspark.sql.DataFrame, optional
@@ -89,7 +94,8 @@ class SprayData:
         self, 
         X : Optional[pyspark.sql.DataFrame] = None, 
         var : Optional[pyspark.sql.DataFrame] = None, 
-        obs : Optional[pyspark.sql.DataFrame] = None, 
+        obs : Optional[pyspark.sql.DataFrame] = None,
+        obsm : Optional[pyspark.sql.DataFrame] = None,
         sam : Optional[pyspark.sql.DataFrame] = None, 
         clu : Optional[pyspark.sql.DataFrame] = None,
         sta : Optional[pyspark.sql.DataFrame] = None,
@@ -99,6 +105,7 @@ class SprayData:
         self.X = X
         self.var = var
         self.obs = obs
+        self.obsm = obsm
         self.sam = sam
         self.clu = clu
         self.sta = sta
@@ -106,7 +113,7 @@ class SprayData:
         self._file_mapping = None  # Cache for lazy loading
         self._persisted = []
         self.write_order = [
-            'X','var','obs','clu','sta','sam'
+            'X','var','obs','obsm','clu','sta','sam'
         ]
         self.set_intermediary_persistance()
         if mode is None:
@@ -243,6 +250,7 @@ class SprayData:
         metadata_variant: Optional[bool] = True,
         metadata_chunk_size: Optional[int] = 50_000,
         existing_sam: Optional[pyspark.sql.DataFrame] = None,
+        obsm_keys: Optional[Union[str, List[str]]] = None,
     ):
         """ Read h5ad files into SprayData object 
 
@@ -284,6 +292,10 @@ class SprayData:
         existing_sam: optional registry (at least file_path, fp_int). Hits keep
             their id; new paths get max+1. None (default) numbers the listing
             0, 1, … in path order.
+        obsm_keys: None (default) skips embeddings. ``'all'`` reads dense 2-D
+            keys that pass the guard. A list is an allowlist (verbatim names).
+            Independent of ``from_raw``. Missing in one file is skipped; a
+            requested key in no file warns. Values are stored as array<float>.
         """
 
 
@@ -321,6 +333,23 @@ class SprayData:
             metadata_variant=metadata_variant,
             metadata_chunk_size=metadata_chunk_size,
         ) # we assume obs always in regular and not raw
+
+        obsm = None
+        if obsm_keys is not None and obsm_keys != []:
+            obsm = read_obsm_from_h5ads(
+                spark,
+                df=listing,
+                force_partitioning=force_partitioning,
+                metadata_chunk_size=metadata_chunk_size,
+                obsm_keys=obsm_keys,
+            )
+            if isinstance(obsm_keys, (list, tuple)):
+                found = {r.key for r in obsm.select('key').distinct().collect()}
+                missing = [k for k in obsm_keys if k not in found]
+                if missing:
+                    warnings.warn(
+                        'obsm_keys not found in any file: ' + ', '.join(missing)
+                    )
         
         if ensembl_reference_df is not None:
             var = var.withColumnRenamed('gene_name','original_provided_gene_name')
@@ -348,6 +377,7 @@ class SprayData:
             X=X,
             var=var,
             obs=obs,
+            obsm=obsm,
             sam=sam,
             mode=mode
         )

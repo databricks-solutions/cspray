@@ -116,6 +116,54 @@ def dummy_h5ad_dense():
     os.remove(f.name)
 
 @pytest.fixture(scope="module")
+def dummy_h5ad_obsm_pair():
+    """Two CSR h5ads with embeddings: ragged X_pca, A-only X_umap, plus skip/error keys.
+
+    File A: float64 X_pca (3x4), X_umap (3x2), square ``graph``, over-cap ``wide``,
+    and a non-dataset ``sparse_emb`` group. File B: float32 X_pca (3x6), int
+    ``spatial`` (3x2). n_obs is 3 so a 3-d embedding would look square — tests
+    keep real embeddings at other widths.
+    """
+    import anndata as ad
+    import h5py
+    from scipy.sparse import csr_matrix
+    from cspray.read import OBSM_MAX_DIMS
+
+    A = ad.AnnData(
+        X=csr_matrix(np.arange(12, dtype="float32").reshape(3, 4)),
+        obs=pd.DataFrame(index=["cA0", "cA1", "cA2"]),
+        var=pd.DataFrame(index=["g0", "g1", "g2", "g3"]),
+    )
+    A.obsm["X_pca"] = np.arange(12, dtype="float64").reshape(3, 4)
+    A.obsm["X_umap"] = np.array(
+        [[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]], dtype="float32"
+    )
+    A.obsm["graph"] = np.eye(3, dtype="float32")
+    A.obsm["wide"] = np.zeros((3, OBSM_MAX_DIMS + 1), dtype="float32")
+
+    B = ad.AnnData(
+        X=csr_matrix(np.arange(12, 24, dtype="float32").reshape(3, 4)),
+        obs=pd.DataFrame(index=["cB0", "cB1", "cB2"]),
+        var=pd.DataFrame(index=["g0", "g1", "g2", "g3"]),
+    )
+    B.obsm["X_pca"] = np.arange(100, 118, dtype="float32").reshape(3, 6)
+    B.obsm["spatial"] = np.array([[0, 0], [1, 0], [2, 1]], dtype="int32")
+
+    fa = tempfile.NamedTemporaryFile(delete=False, suffix=".h5ad")
+    fb = tempfile.NamedTemporaryFile(delete=False, suffix=".h5ad")
+    A.write(fa.name)
+    B.write(fb.name)
+    with h5py.File(fa.name, "a") as f:
+        g = f["obsm"].create_group("sparse_emb")
+        g.attrs["encoding-type"] = "csr_matrix"
+
+    yield [fa.name, fb.name]
+
+    os.remove(fa.name)
+    os.remove(fb.name)
+
+
+@pytest.fixture(scope="module")
 def dummy_h5ad_empty_x():
     """A CSR h5ad with cells/genes but zero stored values (nnz == 0).
 

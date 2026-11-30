@@ -98,6 +98,12 @@ cs.md.run(
 )
 ```
 
+`obsm_keys` is off unless you pass it: a list of names, or `'all'`. That
+writes `{CATALOG}.{SCHEMA}.bronze_obsm` (same bronze `join_char`, not dest).
+Values are always `array<float>` (float32). Keys stay as in the file and
+are not comparable across files. `from_tables` warns if that table is
+missing — expected until you turn this on.
+
 Published files rarely agree on their obs columns. The first
 `cs.md.run(..., suggested=True)` turns the useful ones into real columns
 (`cs.md.profile` is how you inspect what the files actually contain). Values

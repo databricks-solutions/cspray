@@ -1091,3 +1091,293 @@ def read_obs_from_h5ads(
         else:
             sdf = sdf.withColumnRenamed('obs_json', 'obs_data')
     return sdf
+
+
+# Dense embeddings only. Square (n_dims == n_obs) is treated as a graph.
+# Over this width, 'all' skips and an explicit list errors.
+OBSM_MAX_DIMS = 128
+OBSM_SOURCE_H5AD = 'h5ad'
+
+
+def _obsm_pa_schema():
+    """Arrow schema for one long ``obsm`` row (mapper output).
+
+    Returns
+    -------
+    pyarrow.Schema
+        ``fp_int`` int32, ``cell_idx`` int64, ``key`` string,
+        ``features`` list of float32, ``n_dims`` int32, ``source`` string.
+    """
+    return pa.schema([
+        ('fp_int', pa.int32()),
+        ('cell_idx', pa.int64()),
+        ('key', pa.string()),
+        ('features', pa.list_(pa.float32())),
+        ('n_dims', pa.int32()),
+        ('source', pa.string()),
+    ])
+
+
+def _obsm_spark_schema():
+    """Spark schema matching ``_obsm_pa_schema`` for ``mapInArrow``.
+
+    Returns
+    -------
+    pyspark.sql.types.StructType
+        Same six fields. ``features`` is ``ArrayType(FloatType)`` (Spark
+        float = float32).
+    """
+    return T.StructType([
+        T.StructField('fp_int', T.IntegerType(), False),
+        T.StructField('cell_idx', T.LongType(), False),
+        T.StructField('key', T.StringType(), False),
+        T.StructField('features', T.ArrayType(T.FloatType()), False),
+        T.StructField('n_dims', T.IntegerType(), False),
+        T.StructField('source', T.StringType(), False),
+    ])
+
+
+def _normalize_obsm_keys(obsm_keys):
+    """Turn a caller value into ``None``, ``'all'``, or a list of names.
+
+    Parameters
+    ----------
+    obsm_keys : None or str or list of str
+        ``None`` or ``[]`` means do not read (``from_h5ads`` default).
+        ``'all'`` means every dense 2-D key that passes the guard.
+        A list is an allowlist (verbatim spellings). Any other string is an
+        error (a single key must be ``['X_umap']``, not ``'X_umap'``).
+
+    Returns
+    -------
+    None or str or list of str
+        ``None`` if reading is off, ``'all'``, or a new list copy.
+
+    Raises
+    ------
+    ValueError
+        If ``obsm_keys`` is a string other than ``'all'``.
+    """
+    if obsm_keys is None or obsm_keys == []:
+        return None
+    if obsm_keys == 'all':
+        return 'all'
+    if isinstance(obsm_keys, str):
+        raise ValueError("obsm_keys must be None, 'all', or a list of key names")
+    return list(obsm_keys)
+
+
+def _obsm_entry_action(obj, n_obs: int, cap: int):
+    """Classify one ``/obsm`` member from HDF5 metadata only (no array read).
+
+    Parameters
+    ----------
+    obj : h5py.Dataset or h5py.Group
+        ``file['obsm'][key]``. Groups (CSR, DataFrame encoding) are not dense
+        2-D arrays.
+    n_obs : int
+        Cell count from the file's ``obs`` index. Used for the square-graph
+        test (``n_dims == n_obs``) and to reject arrays whose row count is
+        not the cell axis.
+    cap : int
+        Max allowed ``shape[1]``. Wider arrays are ``over_cap``.
+
+    Returns
+    -------
+    action : {'ok', 'skip', 'square', 'over_cap'}
+        ``ok`` — dense 2-D, rows match ``n_obs``, width in ``(0, cap]`` and
+        not equal to ``n_obs``.
+        ``skip`` — not a 2-D dataset, or ``shape[0] != n_obs``.
+        ``square`` — ``shape[1] == n_obs`` (treat as a graph).
+        ``over_cap`` — ``shape[1] > cap``.
+    n_dims : int or None
+        ``shape[1]`` when the object is a 2-D dataset with the right number
+        of rows; otherwise ``None``.
+    """
+    if not isinstance(obj, h5py.Dataset) or getattr(obj, 'ndim', 0) != 2:
+        return 'skip', None
+    if int(obj.shape[0]) != int(n_obs):
+        return 'skip', None
+    n_dims = int(obj.shape[1])
+    if n_dims == int(n_obs):
+        return 'square', n_dims
+    if n_dims > cap:
+        return 'over_cap', n_dims
+    return 'ok', n_dims
+
+
+def mapinarrow_obsm_from_h5ad(
+    itr: Iterator,
+    obsm_keys,
+    cap: int = OBSM_MAX_DIMS,
+):
+    """Worker mapper: HDF5 ``/obsm`` slices → long Arrow batches.
+
+    Each input row is one cell range of one file. Surviving keys emit one
+    output row per cell in that range. Values are cast to float32. Missing
+    keys in a file produce no rows. Guard failures under ``'all'`` are
+    skipped; under an explicit list they raise.
+
+    Parameters
+    ----------
+    itr : iterator of pyarrow.RecordBatch
+        Batches with ``file_path``, ``fp_int``, ``start_idx``, ``end_idx``
+        (``end_idx`` exclusive), same ranges as the obs reader.
+    obsm_keys : {'all'} or list of str
+        Already normalized. ``'all'`` walks ``/obsm``; a list is an
+        allowlist (absent names are skipped per file).
+    cap : int, optional
+        Width cap passed to ``_obsm_entry_action``. Default ``OBSM_MAX_DIMS``.
+
+    Yields
+    ------
+    pyarrow.RecordBatch
+        Schema ``_obsm_pa_schema``. ``source`` is always ``'h5ad'``. Empty
+        ranges / files with no surviving keys yield nothing.
+
+    Raises
+    ------
+    ValueError
+        Named key exists but is not dense 2-D, looks square, or is over
+        ``cap``.
+    """
+    schema = _obsm_pa_schema()
+    allow_all = obsm_keys == 'all'
+    requested = None if allow_all else list(obsm_keys)
+    for batch in itr:
+        d = batch.to_pydict()
+        for file_path, fp_int, start_idx, end_idx in zip(
+            d['file_path'], d['fp_int'], d['start_idx'], d['end_idx'],
+        ):
+            with h5py.File(file_path, 'r') as file:
+                if 'obsm' not in file or 'obs' not in file:
+                    continue
+                n_obs = _index_n_rows(file['obs'])
+                present = list(file['obsm'].keys())
+                keys = present if allow_all else [k for k in requested if k in present]
+                fp_ints = []
+                cell_idxs = []
+                key_out = []
+                features = []
+                n_dims_out = []
+                sources = []
+                for key in keys:
+                    obj = file['obsm'][key]
+                    action, n_dims = _obsm_entry_action(obj, n_obs, cap)
+                    if action != 'ok':
+                        if allow_all:
+                            continue
+                        if action == 'square':
+                            raise ValueError(
+                                f"obsm key {key!r} looks square "
+                                f"(n_dims == n_obs == {n_obs}); refusing graphs"
+                            )
+                        if action == 'over_cap':
+                            raise ValueError(
+                                f"obsm key {key!r} has n_dims={n_dims} over cap {cap}"
+                            )
+                        raise ValueError(
+                            f"obsm key {key!r} is not a dense 2-D array"
+                        )
+                    sl = np.asarray(obj[start_idx:end_idx, :], dtype=np.float32)
+                    n = sl.shape[0]
+                    if n == 0:
+                        continue
+                    fp_ints.extend([int(fp_int)] * n)
+                    cell_idxs.extend(range(int(start_idx), int(start_idx) + n))
+                    key_out.extend([str(key)] * n)
+                    features.extend(sl.tolist())
+                    n_dims_out.extend([int(n_dims)] * n)
+                    sources.extend([OBSM_SOURCE_H5AD] * n)
+            if not fp_ints:
+                continue
+            yield pa.RecordBatch.from_pydict(
+                {
+                    'fp_int': fp_ints,
+                    'cell_idx': cell_idxs,
+                    'key': key_out,
+                    'features': features,
+                    'n_dims': n_dims_out,
+                    'source': sources,
+                },
+                schema=schema,
+            )
+
+
+def read_obsm_from_h5ads(
+    spark: pyspark.sql.session.SparkSession,
+    path: Optional[Union[List, str]] = None,
+    df: Optional[pyspark.sql.DataFrame] = None,
+    force_partitioning: Optional[int] = None,
+    metadata_chunk_size: Optional[int] = None,
+    obsm_keys: Optional[Union[str, List[str]]] = 'all',
+    cap: int = OBSM_MAX_DIMS,
+):
+    """Read h5ad ``/obsm`` embeddings into a long Spark DataFrame.
+
+    Independent of ``from_raw`` (``/obsm`` is top-level). This function's
+    default is ``obsm_keys='all'`` because the caller already opted in;
+    ``SprayData.from_h5ads`` defaults to ``None`` (off) and only calls here
+    when keys are set. Chunk ranges match ``read_obs_from_h5ads`` so
+    ``cell_idx`` is the same integer as on ``obs``.
+
+    Parameters
+    ----------
+    spark : pyspark.sql.SparkSession
+        Session used to build the listing and run ``mapInArrow``.
+    path : str or list of str, optional
+        Directory of h5ads, one file, or a list of paths. Ignored if ``df``
+        is set.
+    df : pyspark.sql.DataFrame, optional
+        Listing with at least ``file_path`` (and ``fp_int`` when already
+        assigned). Provide ``path`` or ``df``, not both.
+    force_partitioning : int, optional
+        If set, repartition the exploded cell-range chunks to this many
+        partitions (small-file tests). ``None`` leaves Spark's default.
+    metadata_chunk_size : int, optional
+        Cells per HDF5 slice, same knob as obs/var. ``None`` reads each
+        file's ``obsm`` in one range (``0 .. n_obs``).
+    obsm_keys : {'all'} or list of str, optional
+        ``'all'`` (default here) — every dense 2-D key that passes the
+        guard. List — verbatim allowlist; missing in one file is skipped;
+        present-but-guarded raises. ``None`` / ``[]`` are rejected (use
+        ``from_h5ads`` to stay off).
+    cap : int, optional
+        Max ``n_dims`` (``shape[1]``). Default ``OBSM_MAX_DIMS`` (128).
+        Under ``'all'``, wider keys are skipped; under a list, they error.
+
+    Returns
+    -------
+    pyspark.sql.DataFrame
+        Long table, one row per ``(fp_int, cell_idx, key)``:
+
+        - ``fp_int`` int — file id from the listing
+        - ``cell_idx`` long — row in that file, aligned with ``obs``
+        - ``key`` string — embedding name as stored (``X_umap``, …)
+        - ``features`` array<float> — length ``n_dims``, float32 (narrower
+          / float64 / ints are cast; NaN/inf kept)
+        - ``n_dims`` int — ``len(features)``; may differ by file for the
+          same key
+        - ``source`` string — always ``'h5ad'`` for this reader
+
+        No ``file_path`` column (join via ``fp_int``). Empty if no key
+        survived.
+
+    Raises
+    ------
+    ValueError
+        ``obsm_keys`` is ``None`` or ``[]``, or a string other than
+        ``'all'``. Guard failures on a named key raise from the workers.
+    """
+    keys = _normalize_obsm_keys(obsm_keys)
+    if keys is None:
+        raise ValueError("read_obsm_from_h5ads requires obsm_keys 'all' or a list")
+    ident = _file_identity_df(construct_h5ad_path_df(path, df, spark))
+    ranged = ident.withColumn('n_obs', udf_get_n_obs(F.col('file_path')))
+    ranged = _explode_row_ranges(
+        ranged, 'n_obs', metadata_chunk_size, force_partitioning,
+    )
+    return ranged.select('file_path', 'fp_int', 'start_idx', 'end_idx').mapInArrow(
+        lambda x: mapinarrow_obsm_from_h5ad(x, obsm_keys=keys, cap=cap),
+        schema=_obsm_spark_schema(),
+    )
