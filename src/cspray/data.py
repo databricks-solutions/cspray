@@ -75,6 +75,10 @@ class SprayData:
         Per-cell embeddings from the file (UMAP, PCA, spatial, …). Empty
         unless a reader filled it. Written with the other bronze tables
         when it is a DataFrame.
+    layers : pyspark.sql.DataFrame, optional
+        Extra sparse matrices from the file (``counts``, ``spliced``, …).
+        Empty unless a reader filled it. Written with the other bronze
+        tables when it is a DataFrame. Not ``X`` and not ``raw.X``.
     sam : pyspark.sql.DataFrame, optional
         Sample metadata.
     clu : pyspark.sql.DataFrame, optional
@@ -96,6 +100,7 @@ class SprayData:
         var : Optional[pyspark.sql.DataFrame] = None, 
         obs : Optional[pyspark.sql.DataFrame] = None,
         obsm : Optional[pyspark.sql.DataFrame] = None,
+        layers : Optional[pyspark.sql.DataFrame] = None,
         sam : Optional[pyspark.sql.DataFrame] = None, 
         clu : Optional[pyspark.sql.DataFrame] = None,
         sta : Optional[pyspark.sql.DataFrame] = None,
@@ -106,6 +111,7 @@ class SprayData:
         self.var = var
         self.obs = obs
         self.obsm = obsm
+        self.layers = layers
         self.sam = sam
         self.clu = clu
         self.sta = sta
@@ -113,7 +119,7 @@ class SprayData:
         self._file_mapping = None  # Cache for lazy loading
         self._persisted = []
         self.write_order = [
-            'X','var','obs','obsm','clu','sta','sam'
+            'X','var','obs','obsm','layers','clu','sta','sam'
         ]
         self.set_intermediary_persistance()
         if mode is None:
