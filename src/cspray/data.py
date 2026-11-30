@@ -70,6 +70,10 @@ class SprayData:
         Gene/feature metadata.
     obs : pyspark.sql.DataFrame, optional
         Cell metadata.
+    obsm : pyspark.sql.DataFrame, optional
+        Per-cell embeddings from the file (UMAP, PCA, spatial, …). Empty
+        unless a reader filled it. Written with the other bronze tables
+        when it is a DataFrame.
     sam : pyspark.sql.DataFrame, optional
         Sample metadata.
     clu : pyspark.sql.DataFrame, optional
@@ -89,7 +93,8 @@ class SprayData:
         self, 
         X : Optional[pyspark.sql.DataFrame] = None, 
         var : Optional[pyspark.sql.DataFrame] = None, 
-        obs : Optional[pyspark.sql.DataFrame] = None, 
+        obs : Optional[pyspark.sql.DataFrame] = None,
+        obsm : Optional[pyspark.sql.DataFrame] = None,
         sam : Optional[pyspark.sql.DataFrame] = None, 
         clu : Optional[pyspark.sql.DataFrame] = None,
         sta : Optional[pyspark.sql.DataFrame] = None,
@@ -99,6 +104,7 @@ class SprayData:
         self.X = X
         self.var = var
         self.obs = obs
+        self.obsm = obsm
         self.sam = sam
         self.clu = clu
         self.sta = sta
@@ -106,7 +112,7 @@ class SprayData:
         self._file_mapping = None  # Cache for lazy loading
         self._persisted = []
         self.write_order = [
-            'X','var','obs','clu','sta','sam'
+            'X','var','obs','obsm','clu','sta','sam'
         ]
         self.set_intermediary_persistance()
         if mode is None:

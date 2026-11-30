@@ -7,9 +7,12 @@ from pyspark.sql import functions as F
 def test_write_order_sam_last():
     """X first (fail-fast); sam last so a crash still looks uningested."""
     sdata = SprayData()
+    assert sdata.obsm is None
     assert sdata.write_order[0] == 'X'
     assert sdata.write_order[-1] == 'sam'
-    assert sdata.write_order == ['X', 'var', 'obs', 'clu', 'sta', 'sam']
+    assert sdata.write_order == [
+        'X', 'var', 'obs', 'obsm', 'clu', 'sta', 'sam'
+    ]
 
 
 def _spy_writes():
@@ -42,14 +45,13 @@ def test_to_tables_writes_present_frames_in_order(dummy_h5ad_pair, spark_collect
 
 
 def test_to_tables_writes_extra_slot_before_sam(dummy_h5ad_pair, spark_collect):
-    """A later table (obsm/layers) just joins write_order ahead of sam."""
+    """Populated obsm is written with the others, still before sam."""
     sdata = SprayData.from_h5ads(
         spark_collect, path=dummy_h5ad_pair, from_raw=False,
         mode='delta', force_partitioning=2,
     )
     sdata.set_intermediary_persistance(False)
     sdata.obsm = sdata.obs
-    sdata.write_order = ['X', 'var', 'obs', 'obsm', 'clu', 'sta', 'sam']
     written, spy = _spy_writes()
     out = sdata.to_tables(
         spark_collect, write_fn=spy, table_base='t', join_char='_'
@@ -119,7 +121,7 @@ def test_to_tables_and_reset_releases_intermediaries(
 def test_to_tables_subset_unknown_raises():
     sdata = SprayData()
     with pytest.raises(ValueError, match='not in write_order'):
-        sdata.to_tables(None, write_fn=lambda *a, **k: None, subset=['obsm'])
+        sdata.to_tables(None, write_fn=lambda *a, **k: None, subset=['layers'])
 
 def test_fp_int_predicate_range_and_in():
     assert fp_int_predicate([7]) == 'fp_int = 7'
