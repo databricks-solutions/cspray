@@ -17,36 +17,62 @@ import numpy as np
 # def my_read_fn(spark, name:str):
 #     return spark.read.format("delta").load(name)
 
-@pytest.fixture(scope="module")
-def downloaded_file():
-
+@pytest.fixture(scope="session")
+def census_source_h5ad():
+    """One CELLxGENE source download per pytest session (processed object on disk)."""
     path = "/tmp/filtered_feature_bc_matrix.h5ad"
-    
+    if os.path.exists(path):
+        os.remove(path)
+    cellxgene_census.download_source_h5ad(
+        dataset_id='0de831e0-a525-4ec5-b717-df56f2de2bf0',
+        to_path=path,
+        census_version="2025-01-30",
+        progress_bar=False,
+    )
+    yield path
     if os.path.exists(path):
         os.remove(path)
 
-    cellxgene_census.download_source_h5ad(
-        dataset_id = '0de831e0-a525-4ec5-b717-df56f2de2bf0', 
-        to_path = path, 
-        census_version = "2025-01-30",
-        progress_bar=False,
-    )
-    sample_adata = sc.read_h5ad(path)
-    
-    # here we use adata.raw if it exists as is assumeed to be unprocessed raw data
-    if "_raw" in sample_adata.__dict__:
-        if sample_adata._raw is not None:
-            sample_adata = sample_adata.raw.to_adata()
 
-    # take small set only for speed of testing
-    sample_adata = sample_adata[:500,:]
-    
-    temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".h5ad")
-    sample_adata.write(temp_file.name)
-    
-    yield temp_file.name
-        
-    os.remove(temp_file.name)
+@pytest.fixture(scope="session")
+def census_slice_h5ads(census_source_h5ad):
+    """500-cell slices: raw counts (pipeline) and processed (obsm). One AnnData read."""
+    adata = sc.read_h5ad(census_source_h5ad)
+
+    processed = adata[:500, :].copy()
+    processed_file = tempfile.NamedTemporaryFile(delete=False, suffix=".h5ad")
+    processed.write(processed_file.name)
+
+    # Pipeline tests: adata.raw if present (unprocessed counts). Drops obsm.
+    raw_src = adata
+    if "_raw" in adata.__dict__ and adata._raw is not None:
+        raw_src = adata.raw.to_adata()
+    raw_slice = raw_src[:500, :].copy()
+    raw_file = tempfile.NamedTemporaryFile(delete=False, suffix=".h5ad")
+    raw_slice.write(raw_file.name)
+
+    yield {'raw': raw_file.name, 'processed': processed_file.name}
+
+    os.remove(raw_file.name)
+    os.remove(processed_file.name)
+
+
+@pytest.fixture(scope="session")
+def downloaded_file(census_slice_h5ads):
+    """500-cell slice of **raw** counts. ``raw.to_adata()`` drops ``obsm``.
+
+    Pipeline tests use this. Do not use it to check embeddings.
+    """
+    yield census_slice_h5ads['raw']
+
+
+@pytest.fixture(scope="session")
+def processed_obsm_h5ad(census_slice_h5ads):
+    """500-cell slice of the **processed** Census object, ``obsm`` kept.
+
+    AnnData slices embeddings with cells. Independent of ``downloaded_file``.
+    """
+    yield census_slice_h5ads['processed']
 
 @pytest.fixture(scope="module")
 def scanpy_read_stage(downloaded_file):
