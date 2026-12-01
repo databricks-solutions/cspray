@@ -287,7 +287,7 @@ class SprayData:
         df: spark dataframe with `file_path` column (optional, can pass path if no df yet made)
         spark: park session to use for reading files
         force_partioning: optional - number of partitions to force (over chunks) not recommended to use except small scale testing
-        chunk_size: number of rows of sparse expression to read at a time
+        chunk_size: nnz per HDF5 slice for ``X`` and ``layers`` (default 30M)
         broadcast_genes: broadcast gene table to workers
         gene_name_column: if provided will use this column to get provided gene names (not ensembl)
         ensembl_reference_df: an optional reference df of ensembl gene ids to gene names, if provided will use instead of h5ad provided gene names
@@ -371,7 +371,7 @@ class SprayData:
                 spark,
                 df=listing,
                 force_partitioning=force_partitioning,
-                metadata_chunk_size=metadata_chunk_size,
+                chunk_size=chunk_size,
                 layer_keys=layer_keys,
             )
             if isinstance(layer_keys, (list, tuple)):

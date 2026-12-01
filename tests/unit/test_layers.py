@@ -95,7 +95,7 @@ def test_layers_named_guard_errors(dummy_h5ad_layers_pair, spark_collect, key):
 def test_layers_chunk_alignment(dummy_h5ad_layers_pair, spark_collect):
     sdata = _from_h5ads(
         spark_collect, dummy_h5ad_layers_pair[0],
-        layer_keys=['counts'], metadata_chunk_size=2,
+        layer_keys=['counts'], chunk_size=2,
     )
     obs_idx = {r.cell_idx for r in sdata.obs.select('cell_idx').collect()}
     lay_idx = {r.cell_idx for r in sdata.layers.select('cell_idx').collect()}

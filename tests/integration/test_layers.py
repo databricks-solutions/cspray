@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import scanpy as sc
+from pyspark.sql import functions as F
 from scipy import sparse
 
 from cspray.data import SprayData
@@ -51,6 +52,7 @@ def test_layers_default_off_on_processed(processed_obsm_h5ad, spark_collect):
 
 
 def test_layers_matches_scanpy_processed(processed_obsm_h5ad, spark_collect):
+    """Every stored nnz equals Scanpy. Compare in Spark; do not collect the table."""
     path = processed_obsm_h5ad
     adata = sc.read_h5ad(path)
     expect_keys = _readable_layer_keys(adata)
@@ -60,30 +62,49 @@ def test_layers_matches_scanpy_processed(processed_obsm_h5ad, spark_collect):
     sdata = _from_h5ads(spark_collect, path, layer_keys='all')
     sdata.set_intermediary_persistance(False)
     assert sdata.layers is not None
-    pdf = sdata.layers.toPandas()
-    got_keys = set(pdf['key'].unique())
+    got_keys = {r.key for r in sdata.layers.select('key').distinct().collect()}
     assert got_keys == set(expect_keys)
 
     for key in expect_keys:
         raw = adata.layers[key]
-        expected = (
-            raw.astype(np.float32)
-            if sparse.issparse(raw)
-            else np.asarray(raw, dtype=np.float32)
+        if sparse.issparse(raw):
+            expected = raw.astype(np.float32).toarray()
+        else:
+            expected = np.asarray(raw, dtype=np.float32)
+        n_expect = int(np.count_nonzero(expected))
+        bc = spark_collect.sparkContext.broadcast(expected)
+        atol = 1e-5
+        rtol = 1e-5
+
+        def _cmp(pdf_iter):
+            exp = bc.value
+            n_obs, n_vars = exp.shape
+            for pdf in pdf_iter:
+                if pdf.empty:
+                    yield pd.DataFrame({
+                        'n': np.array([0], dtype=np.int64),
+                        'n_bad': np.array([0], dtype=np.int64),
+                    })
+                    continue
+                ci = pdf['cell_idx'].to_numpy(dtype=np.int64)
+                gi = pdf['gene_idx'].to_numpy(dtype=np.int64)
+                val = pdf['expression'].to_numpy(dtype=np.float32)
+                ok = (ci >= 0) & (ci < n_obs) & (gi >= 0) & (gi < n_vars)
+                pred = np.zeros(len(ci), dtype=np.float32)
+                pred[ok] = exp[ci[ok], gi[ok]]
+                close = np.abs(val - pred) <= (atol + rtol * np.abs(pred))
+                n_bad = int((~ok | ~close).sum())
+                yield pd.DataFrame({
+                    'n': np.array([len(pdf)], dtype=np.int64),
+                    'n_bad': np.array([n_bad], dtype=np.int64),
+                })
+
+        stats = (
+            sdata.layers.filter(F.col('key') == key)
+            .select('cell_idx', 'gene_idx', 'expression')
+            .mapInPandas(_cmp, schema='n long, n_bad long')
         )
-        if sparse.issparse(expected):
-            expected = expected.toarray()
-        exp_coo = sparse.coo_matrix(expected)
-        sub = pdf.loc[pdf['key'] == key]
-        assert len(sub) == exp_coo.nnz
-        got = sparse.coo_matrix(
-            (
-                sub['expression'].to_numpy(dtype=np.float32),
-                (
-                    sub['cell_idx'].to_numpy(dtype=np.int64),
-                    sub['gene_idx'].to_numpy(dtype=np.int64),
-                ),
-            ),
-            shape=expected.shape,
-        )
-        np.testing.assert_allclose(got.toarray(), expected, rtol=1e-5, atol=1e-5)
+        n, n_bad = stats.agg(F.sum('n'), F.sum('n_bad')).collect()[0]
+        bc.unpersist()
+        assert n_bad == 0, f"{key}: {n_bad} values differ from scanpy"
+        assert n == n_expect, f"{key}: stored {n} nnz, scanpy {n_expect}"

@@ -1452,95 +1452,149 @@ def _layer_entry_action(obj, n_obs: int):
     return 'skip'
 
 
-def _csr_layer_row_coo(group, start: int, end: int):
-    """Rows ``[start, end)`` of an h5ad CSR group as COO with global row indices."""
-    shape = tuple(int(x) for x in group.attrs['shape'])
-    n_cols = shape[1]
-    n_rows = int(end) - int(start)
-    if n_rows <= 0:
-        return None
-    indptr = np.asarray(group['indptr'][start:end + 1])
-    data_start = int(indptr[0])
-    data_end = int(indptr[-1])
-    if data_end <= data_start:
-        return None
-    data = np.asarray(group['data'][data_start:data_end], dtype=np.float32)
-    indices = np.asarray(group['indices'][data_start:data_end])
-    local_ptr = indptr - data_start
-    csr = sparse.csr_matrix((data, indices, local_ptr), shape=(n_rows, n_cols))
-    coo = csr.tocoo()
-    if coo.nnz == 0:
-        return None
-    return sparse.coo_matrix(
-        (np.asarray(coo.data, dtype=np.float32), (coo.row + int(start), coo.col)),
-        shape=(shape[0], n_cols),
-    )
+def _layer_nnz_n_cols(obj, action: str):
+    """Stored length used for nnz-chunking, plus ``n_cols`` for dense ravel."""
+    if action == 'ok_csr':
+        shape = obj.attrs.get('shape')
+        n_cols = int(shape[1]) if shape is not None else 0
+        return int(obj['data'].shape[0]), n_cols
+    n_cols = int(obj.shape[1])
+    return int(obj.shape[0]) * n_cols, n_cols
 
 
-def mapinarrow_layers_from_h5ad(itr: Iterator, layer_keys):
-    """Worker mapper: HDF5 ``/layers`` cell slices → long COO Arrow batches.
+_LAYER_NNZ_SCHEMA = T.StructType([
+    T.StructField('file_path', T.StringType(), False),
+    T.StructField('fp_int', T.IntegerType(), False),
+    T.StructField('key', T.StringType(), False),
+    T.StructField('kind', T.StringType(), False),
+    T.StructField('nnz', T.LongType(), False),
+    T.StructField('n_cols', T.IntegerType(), False),
+])
 
-    Independent of ``from_raw``. Guard failures under ``'all'`` are skipped;
-    under an explicit list they raise. Missing keys in a file produce no rows.
-    """
-    schema = _layers_pa_schema()
+
+def _inspect_layers_one(file_path, fp_int, allow_all, requested):
+    """Per-file ``/layers`` inventory: key, csr/dense, nnz, n_cols."""
+    rows = []
+    with h5py.File(file_path, 'r') as f:
+        if 'layers' not in f or 'obs' not in f:
+            return rows
+        n_obs = _index_n_rows(f['obs'])
+        present = list(f['layers'].keys())
+        keys = present if allow_all else [k for k in requested if k in present]
+        for key in keys:
+            obj = f['layers'][key]
+            action = _layer_entry_action(obj, n_obs)
+            if action == 'skip':
+                if allow_all:
+                    continue
+                raise ValueError(
+                    f"layer key {key!r} is not a CSR or dense 2-D matrix"
+                )
+            nnz, n_cols = _layer_nnz_n_cols(obj, action)
+            if nnz <= 0:
+                continue
+            rows.append({
+                'file_path': file_path,
+                'fp_int': int(fp_int),
+                'key': str(key),
+                'kind': 'csr' if action == 'ok_csr' else 'dense',
+                'nnz': int(nnz),
+                'n_cols': int(n_cols),
+            })
+    return rows
+
+
+def _empty_layer_nnz_pdf():
+    return pd.DataFrame({
+        'file_path': pd.Series(dtype='object'),
+        'fp_int': pd.Series(dtype='int32'),
+        'key': pd.Series(dtype='object'),
+        'kind': pd.Series(dtype='object'),
+        'nnz': pd.Series(dtype='int64'),
+        'n_cols': pd.Series(dtype='int32'),
+    })
+
+
+def _inspect_layers_partition(pdf_iter, layer_keys):
     allow_all = layer_keys == 'all'
     requested = None if allow_all else list(layer_keys)
+    cols = [f.name for f in _LAYER_NNZ_SCHEMA]
+    for pdf in pdf_iter:
+        records = []
+        for file_path, fp_int in zip(pdf['file_path'].tolist(), pdf['fp_int'].tolist()):
+            records.extend(
+                _inspect_layers_one(file_path, fp_int, allow_all, requested)
+            )
+        yield (
+            pd.DataFrame.from_records(records, columns=cols)
+            if records else _empty_layer_nnz_pdf()
+        )
+
+
+def _bind_inspect_layers(layer_keys):
+    def _fn(pdf_iter):
+        yield from _inspect_layers_partition(pdf_iter, layer_keys)
+    return _fn
+
+
+def mapinarrow_layers_from_h5ad(itr: Iterator):
+    """Worker mapper: nnz slices of one ``/layers`` key → long COO Arrow batches.
+
+    ``start_idx`` / ``end_idx`` are inclusive data indices (CSR ``data``, or
+    C-order flatten of a dense array), same convention as ``X``.
+    """
+    schema = _layers_pa_schema()
     for batch in itr:
         d = batch.to_pydict()
-        for file_path, fp_int, start_idx, end_idx in zip(
-            d['file_path'], d['fp_int'], d['start_idx'], d['end_idx'],
+        for file_path, fp_int, key, kind, n_cols, start_idx, end_idx in zip(
+            d['file_path'], d['fp_int'], d['key'], d['kind'],
+            d['n_cols'], d['start_idx'], d['end_idx'],
         ):
             start_idx = int(start_idx)
             end_idx = int(end_idx)
+            n_cols = int(n_cols)
+            kind = kind.decode() if isinstance(kind, (bytes, bytearray)) else str(kind)
+            key = key.decode() if isinstance(key, (bytes, bytearray)) else str(key)
             with h5py.File(file_path, 'r') as file:
-                if 'layers' not in file or 'obs' not in file:
+                if 'layers' not in file or key not in file['layers']:
                     continue
-                n_obs = _index_n_rows(file['obs'])
-                present = list(file['layers'].keys())
-                keys = present if allow_all else [k for k in requested if k in present]
-                fp_ints = []
-                cell_idxs = []
-                gene_idxs = []
-                key_out = []
-                exprs = []
-                for key in keys:
-                    obj = file['layers'][key]
-                    action = _layer_entry_action(obj, n_obs)
-                    if action == 'skip':
-                        if allow_all:
-                            continue
-                        raise ValueError(
-                            f"layer key {key!r} is not a CSR or dense 2-D matrix"
-                        )
-                    if action == 'ok_csr':
-                        coo = _csr_layer_row_coo(obj, start_idx, end_idx)
-                    else:
-                        arr = np.asarray(obj[start_idx:end_idx, :], dtype=np.float32)
-                        coo = sparse.coo_matrix(arr)
-                        if coo.nnz:
-                            coo = sparse.coo_matrix(
-                                (coo.data, (coo.row + start_idx, coo.col)),
-                                shape=(n_obs, arr.shape[1]),
-                            )
-                        else:
-                            coo = None
+                obj = file['layers'][key]
+                if kind == 'csr':
+                    coo = get_csr_submatrix_from_raw(
+                        obj['data'], obj['indices'], obj['indptr'],
+                        start_idx, end_idx, backed=True, tocoo=True,
+                    )
                     if coo is None or coo.nnz == 0:
                         continue
                     n = int(coo.nnz)
-                    fp_ints.extend([int(fp_int)] * n)
-                    cell_idxs.extend(coo.row.astype(np.int64).tolist())
-                    gene_idxs.extend(coo.col.astype(np.int64).tolist())
-                    key_out.extend([str(key)] * n)
-                    exprs.extend(np.asarray(coo.data, dtype=np.float32).tolist())
-            if not fp_ints:
-                continue
+                    cell_idxs = coo.row.astype(np.int64).tolist()
+                    gene_idxs = coo.col.astype(np.int64).tolist()
+                    exprs = np.asarray(coo.data, dtype=np.float32).tolist()
+                else:
+                    r0 = start_idx // n_cols
+                    r1 = end_idx // n_cols
+                    block = np.asarray(obj[r0:r1 + 1, :], dtype=np.float32)
+                    flat = block.ravel()
+                    local_start = start_idx - r0 * n_cols
+                    local_end = end_idx - r0 * n_cols
+                    sl = flat[local_start:local_end + 1]
+                    ks = np.arange(start_idx, end_idx + 1, dtype=np.int64)
+                    nz = sl != 0
+                    if not np.any(nz):
+                        continue
+                    ks = ks[nz]
+                    sl = sl[nz]
+                    n = int(ks.size)
+                    cell_idxs = (ks // n_cols).tolist()
+                    gene_idxs = (ks % n_cols).tolist()
+                    exprs = sl.tolist()
+            fp_ints = [int(fp_int)] * n
             yield pa.RecordBatch.from_pydict(
                 {
                     'fp_int': fp_ints,
                     'cell_idx': cell_idxs,
                     'gene_idx': gene_idxs,
-                    'key': key_out,
+                    'key': [key] * n,
                     'expression': exprs,
                 },
                 schema=schema,
@@ -1552,7 +1606,7 @@ def read_layers_from_h5ads(
     path: Optional[Union[List, str]] = None,
     df: Optional[pyspark.sql.DataFrame] = None,
     force_partitioning: Optional[int] = None,
-    metadata_chunk_size: Optional[int] = None,
+    chunk_size: Optional[int] = 30_000_000,
     layer_keys: Optional[Union[str, List[str]]] = 'all',
 ):
     """Read h5ad ``/layers`` into a long Spark DataFrame (nnz rows + ``key``).
@@ -1560,8 +1614,8 @@ def read_layers_from_h5ads(
     Independent of ``from_raw`` (``/layers`` is top-level; ``gene_idx`` is
     the file's default var). This function's default is ``layer_keys='all'``
     because the caller already opted in; ``SprayData.from_h5ads`` defaults
-    to ``None`` (off). Cell ranges match ``read_obs_from_h5ads``. Does not
-    copy ``X`` or ``raw.X``.
+    to ``None`` (off). Chunking matches ``X``: per-key nnz ranges of
+    ``chunk_size``. Does not copy ``X`` or ``raw.X``.
 
     Parameters
     ----------
@@ -1574,12 +1628,12 @@ def read_layers_from_h5ads(
         Listing with at least ``file_path`` (and ``fp_int`` when already
         assigned). Provide ``path`` or ``df``, not both.
     force_partitioning : int, optional
-        If set, repartition the exploded cell-range chunks to this many
-        partitions (small-file tests).
-    metadata_chunk_size : int, optional
-        Cells per HDF5 slice, same knob as obs/obsm. ``None`` reads each
-        file's layers in one range (``0 .. n_obs``). Not ``X``'s nnz
-        ``chunk_size`` (each layer has its own sparsity).
+        If set, repartition exploded nnz chunks to this many partitions
+        (small-file tests).
+    chunk_size : int, optional
+        Stored values per HDF5 slice, same knob as ``X`` (default 30M).
+        Each ``(file, key)`` has its own nnz (CSR ``data`` length, or
+        ``n_obs * n_cols`` for dense).
     layer_keys : {'all'} or list of str, optional
         ``'all'`` (default here) — every CSR / dense 2-D key that passes
         the guard. List — verbatim allowlist; missing in one file is
@@ -1610,12 +1664,22 @@ def read_layers_from_h5ads(
     if keys is None:
         raise ValueError("read_layers_from_h5ads requires layer_keys 'all' or a list")
     ident = _file_identity_df(construct_h5ad_path_df(path, df, spark))
-    ranged = ident.withColumn('n_obs', udf_get_n_obs(F.col('file_path')))
-    ranged = _explode_row_ranges(
-        ranged, 'n_obs', metadata_chunk_size, force_partitioning,
+    n = force_partitioning or spark.sparkContext.defaultParallelism
+    inspected = (
+        ident.select('file_path', 'fp_int')
+        .repartition(n)
+        .mapInPandas(
+            _bind_inspect_layers(keys),
+            schema=_LAYER_NNZ_SCHEMA,
+        )
     )
-    sdf = ranged.select('file_path', 'fp_int', 'start_idx', 'end_idx').mapInArrow(
-        lambda x: mapinarrow_layers_from_h5ad(x, layer_keys=keys),
+    ranged = _explode_nnz_ranges(
+        inspected, 'nnz', chunk_size, force_partitioning,
+    )
+    sdf = ranged.select(
+        'file_path', 'fp_int', 'key', 'kind', 'n_cols', 'start_idx', 'end_idx',
+    ).mapInArrow(
+        mapinarrow_layers_from_h5ad,
         schema=_layers_spark_schema(),
     )
     return sdf.join(ident, on='fp_int', how='left')
