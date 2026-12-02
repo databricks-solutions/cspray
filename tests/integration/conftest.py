@@ -11,6 +11,66 @@ import cspray as cs
 import pandas as pd
 import numpy as np
 
+_CENSUS_VERSION = '2025-01-30'
+_CENSUS_DENSE_ID = '0de831e0-a525-4ec5-b717-df56f2de2bf0'
+_CENSUS_CSR_ID = 'bdd109f1-ca27-45dc-bb9f-473008449428'
+
+
+def _census_cache_dir():
+    path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), '..', '.cache', 'census')
+    )
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _census_refresh():
+    return os.environ.get('CSPRAY_CENSUS_REFRESH', '').strip().lower() in {
+        '1', 'true', 'yes',
+    }
+
+
+def _cached_h5ad(path, fill):
+    """Return ``path``, downloading/writing only on miss or refresh. Keep on disk."""
+    if _census_refresh() and os.path.exists(path):
+        os.remove(path)
+        print(f'census cache refresh: {path}')
+    if os.path.exists(path):
+        print(f'census cache hit: {path}')
+        return path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    print(f'census cache miss: {path}')
+    fill(path)
+    return path
+
+
+def _census_source_path(dataset_id, census_version=_CENSUS_VERSION):
+    return os.path.join(
+        _census_cache_dir(), f'{dataset_id}_{census_version}.h5ad',
+    )
+
+
+def _census_slice_path(dataset_id, kind, census_version=_CENSUS_VERSION):
+    return os.path.join(
+        _census_cache_dir(),
+        f'{dataset_id}_{census_version}_{kind}_n500.h5ad',
+    )
+
+
+def _download_census_source(dataset_id, census_version=_CENSUS_VERSION):
+    path = _census_source_path(dataset_id, census_version)
+
+    def fill(dest):
+        cellxgene_census.download_source_h5ad(
+            dataset_id=dataset_id,
+            to_path=dest,
+            census_version=census_version,
+            progress_bar=False,
+        )
+
+    return _cached_h5ad(path, fill)
+
+
 # def my_write_fn(df, name:str):
 #     df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(name)
 
@@ -19,42 +79,37 @@ import numpy as np
 
 @pytest.fixture(scope="session")
 def census_source_h5ad():
-    """One CELLxGENE source download per pytest session (processed object on disk)."""
-    path = "/tmp/filtered_feature_bc_matrix.h5ad"
-    if os.path.exists(path):
-        os.remove(path)
-    cellxgene_census.download_source_h5ad(
-        dataset_id='0de831e0-a525-4ec5-b717-df56f2de2bf0',
-        to_path=path,
-        census_version="2025-01-30",
-        progress_bar=False,
-    )
-    yield path
-    if os.path.exists(path):
-        os.remove(path)
+    """CELLxGENE source on disk (processed object). Cached under tests/.cache/census."""
+    yield _download_census_source(_CENSUS_DENSE_ID)
 
 
 @pytest.fixture(scope="session")
 def census_slice_h5ads(census_source_h5ad):
-    """500-cell slices: raw counts (pipeline) and processed (obsm). One AnnData read."""
-    adata = sc.read_h5ad(census_source_h5ad)
-
-    processed = adata[:500, :].copy()
-    processed_file = tempfile.NamedTemporaryFile(delete=False, suffix=".h5ad")
-    processed.write(processed_file.name)
-
-    # Pipeline tests: adata.raw if present (unprocessed counts). Drops obsm.
-    raw_src = adata
-    if "_raw" in adata.__dict__ and adata._raw is not None:
-        raw_src = adata.raw.to_adata()
-    raw_slice = raw_src[:500, :].copy()
-    raw_file = tempfile.NamedTemporaryFile(delete=False, suffix=".h5ad")
-    raw_slice.write(raw_file.name)
-
-    yield {'raw': raw_file.name, 'processed': processed_file.name}
-
-    os.remove(raw_file.name)
-    os.remove(processed_file.name)
+    """500-cell slices: raw counts (pipeline) and processed (obsm). Cached next to source."""
+    processed_path = _census_slice_path(_CENSUS_DENSE_ID, 'processed')
+    raw_path = _census_slice_path(_CENSUS_DENSE_ID, 'raw')
+    if _census_refresh():
+        for p in (processed_path, raw_path):
+            if os.path.exists(p):
+                os.remove(p)
+                print(f'census cache refresh: {p}')
+    have_p = os.path.exists(processed_path)
+    have_r = os.path.exists(raw_path)
+    if have_p:
+        print(f'census cache hit: {processed_path}')
+    if have_r:
+        print(f'census cache hit: {raw_path}')
+    if not (have_p and have_r):
+        print(f'census cache miss: slices from {census_source_h5ad}')
+        adata = sc.read_h5ad(census_source_h5ad)
+        if not have_p:
+            adata[:500, :].copy().write(processed_path)
+        if not have_r:
+            raw_src = adata
+            if "_raw" in adata.__dict__ and adata._raw is not None:
+                raw_src = adata.raw.to_adata()
+            raw_src[:500, :].copy().write(raw_path)
+    yield {'raw': raw_path, 'processed': processed_path}
 
 
 @pytest.fixture(scope="session")
@@ -78,29 +133,19 @@ def processed_obsm_h5ad(census_slice_h5ads):
 @pytest.fixture(scope="session")
 def census_csr_layers_source_h5ad():
     """CELLxGENE source with a CSR ``/layers`` group."""
-    path = "/tmp/census_csr_layers.h5ad"
-    if os.path.exists(path):
-        os.remove(path)
-    cellxgene_census.download_source_h5ad(
-        dataset_id='bdd109f1-ca27-45dc-bb9f-473008449428',
-        to_path=path,
-        census_version="2025-01-30",
-        progress_bar=False,
-    )
-    yield path
-    if os.path.exists(path):
-        os.remove(path)
+    yield _download_census_source(_CENSUS_CSR_ID)
 
 
 @pytest.fixture(scope="session")
 def processed_csr_layers_h5ad(census_csr_layers_source_h5ad):
     """500-cell processed slice; ``/layers`` CSR kept. Not ``raw.to_adata()``."""
-    adata = sc.read_h5ad(census_csr_layers_source_h5ad)
-    processed = adata[:500, :].copy()
-    processed_file = tempfile.NamedTemporaryFile(delete=False, suffix=".h5ad")
-    processed.write(processed_file.name)
-    yield processed_file.name
-    os.remove(processed_file.name)
+    path = _census_slice_path(_CENSUS_CSR_ID, 'processed')
+
+    def fill(dest):
+        adata = sc.read_h5ad(census_csr_layers_source_h5ad)
+        adata[:500, :].copy().write(dest)
+
+    yield _cached_h5ad(path, fill)
 
 @pytest.fixture(scope="module")
 def scanpy_read_stage(downloaded_file):
