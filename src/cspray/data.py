@@ -18,6 +18,7 @@ from .read import (
     read_var_from_h5ads,
     read_obs_from_h5ads,
     read_obsm_from_h5ads,
+    read_layers_from_h5ads,
     construct_h5ad_path_df,
     assign_fp_int,
 )
@@ -75,6 +76,10 @@ class SprayData:
         Per-cell embeddings from the file (UMAP, PCA, spatial, …). Empty
         unless a reader filled it. Written with the other bronze tables
         when it is a DataFrame.
+    layers : pyspark.sql.DataFrame, optional
+        Extra sparse matrices from the file (``counts``, ``spliced``, …).
+        Empty unless a reader filled it. Written with the other bronze
+        tables when it is a DataFrame. Not ``X`` and not ``raw.X``.
     sam : pyspark.sql.DataFrame, optional
         Sample metadata.
     clu : pyspark.sql.DataFrame, optional
@@ -96,6 +101,7 @@ class SprayData:
         var : Optional[pyspark.sql.DataFrame] = None, 
         obs : Optional[pyspark.sql.DataFrame] = None,
         obsm : Optional[pyspark.sql.DataFrame] = None,
+        layers : Optional[pyspark.sql.DataFrame] = None,
         sam : Optional[pyspark.sql.DataFrame] = None, 
         clu : Optional[pyspark.sql.DataFrame] = None,
         sta : Optional[pyspark.sql.DataFrame] = None,
@@ -106,6 +112,7 @@ class SprayData:
         self.var = var
         self.obs = obs
         self.obsm = obsm
+        self.layers = layers
         self.sam = sam
         self.clu = clu
         self.sta = sta
@@ -113,7 +120,7 @@ class SprayData:
         self._file_mapping = None  # Cache for lazy loading
         self._persisted = []
         self.write_order = [
-            'X','var','obs','obsm','clu','sta','sam'
+            'X','var','obs','obsm','layers','clu','sta','sam'
         ]
         self.set_intermediary_persistance()
         if mode is None:
@@ -251,6 +258,7 @@ class SprayData:
         metadata_chunk_size: Optional[int] = 50_000,
         existing_sam: Optional[pyspark.sql.DataFrame] = None,
         obsm_keys: Optional[Union[str, List[str]]] = None,
+        layer_keys: Optional[Union[str, List[str]]] = None,
     ):
         """ Read h5ad files into SprayData object 
 
@@ -279,7 +287,7 @@ class SprayData:
         df: spark dataframe with `file_path` column (optional, can pass path if no df yet made)
         spark: park session to use for reading files
         force_partioning: optional - number of partitions to force (over chunks) not recommended to use except small scale testing
-        chunk_size: number of rows of sparse expression to read at a time
+        chunk_size: nnz per HDF5 slice for ``X`` and ``layers`` (default 30M)
         broadcast_genes: broadcast gene table to workers
         gene_name_column: if provided will use this column to get provided gene names (not ensembl)
         ensembl_reference_df: an optional reference df of ensembl gene ids to gene names, if provided will use instead of h5ad provided gene names
@@ -296,6 +304,12 @@ class SprayData:
             keys that pass the guard. A list is an allowlist (verbatim names).
             Independent of ``from_raw``. Missing in one file is skipped; a
             requested key in no file warns. Values are stored as array<float>.
+        layer_keys: None (default) skips file layers. ``'all'`` reads CSR or
+            dense 2-D keys under ``/layers`` that pass the guard. A list is
+            an allowlist (verbatim names). Independent of ``from_raw``;
+            ``gene_idx`` is the file's top-level var, not raw. Missing in
+            one file is skipped; a requested key in no file warns. Does not
+            copy ``X`` or ``raw.X``.
         """
 
 
@@ -350,6 +364,23 @@ class SprayData:
                     warnings.warn(
                         'obsm_keys not found in any file: ' + ', '.join(missing)
                     )
+
+        layers = None
+        if layer_keys is not None and layer_keys != []:
+            layers = read_layers_from_h5ads(
+                spark,
+                df=listing,
+                force_partitioning=force_partitioning,
+                chunk_size=chunk_size,
+                layer_keys=layer_keys,
+            )
+            if isinstance(layer_keys, (list, tuple)):
+                found = {r.key for r in layers.select('key').distinct().collect()}
+                missing = [k for k in layer_keys if k not in found]
+                if missing:
+                    warnings.warn(
+                        'layer_keys not found in any file: ' + ', '.join(missing)
+                    )
         
         if ensembl_reference_df is not None:
             var = var.withColumnRenamed('gene_name','original_provided_gene_name')
@@ -378,6 +409,7 @@ class SprayData:
             var=var,
             obs=obs,
             obsm=obsm,
+            layers=layers,
             sam=sam,
             mode=mode
         )

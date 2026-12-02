@@ -164,6 +164,77 @@ def dummy_h5ad_obsm_pair():
 
 
 @pytest.fixture(scope="module")
+def dummy_h5ad_layers_pair():
+    """Two CSR h5ads with extra layers: shared ``counts``, A-only ``spliced``.
+
+    File A: CSR ``counts`` (3 nnz), dense float64 ``spliced`` (2 nnz). File B:
+    CSR ``counts`` (5 nnz), int ``umi``. Both get injected CSC / dataframe
+    groups that ``'all'`` must skip. 3 cells × 4 genes so ``n_obs != n_vars``.
+    """
+    import anndata as ad
+    import h5py
+    from scipy.sparse import csr_matrix
+
+    A = ad.AnnData(
+        X=csr_matrix(np.arange(12, dtype="float32").reshape(3, 4)),
+        obs=pd.DataFrame(index=["cA0", "cA1", "cA2"]),
+        var=pd.DataFrame(index=["g0", "g1", "g2", "g3"]),
+    )
+    A.layers["counts"] = csr_matrix(
+        np.array(
+            [[1.0, 0.0, 0.0, 0.0],
+             [0.0, 2.0, 0.0, 0.0],
+             [0.0, 0.0, 3.0, 0.0]],
+            dtype="float32",
+        )
+    )
+    A.layers["spliced"] = np.array(
+        [[1.5, 0.0, 0.0, 0.0],
+         [0.0, 0.0, 0.0, 0.0],
+         [0.0, 0.0, 0.0, 2.5]],
+        dtype="float64",
+    )
+
+    B = ad.AnnData(
+        X=csr_matrix(np.arange(12, 24, dtype="float32").reshape(3, 4)),
+        obs=pd.DataFrame(index=["cB0", "cB1", "cB2"]),
+        var=pd.DataFrame(index=["g0", "g1", "g2", "g3"]),
+    )
+    B.layers["counts"] = csr_matrix(
+        np.array(
+            [[10.0, 11.0, 0.0, 0.0],
+             [0.0, 12.0, 0.0, 0.0],
+             [0.0, 0.0, 13.0, 14.0]],
+            dtype="float32",
+        )
+    )
+    B.layers["umi"] = csr_matrix(
+        np.array(
+            [[1, 0, 0, 0],
+             [0, 0, 0, 0],
+             [0, 0, 0, 2]],
+            dtype="int32",
+        )
+    )
+
+    fa = tempfile.NamedTemporaryFile(delete=False, suffix=".h5ad")
+    fb = tempfile.NamedTemporaryFile(delete=False, suffix=".h5ad")
+    A.write(fa.name)
+    B.write(fb.name)
+    for path in (fa.name, fb.name):
+        with h5py.File(path, "a") as f:
+            g = f["layers"].create_group("skip_csc")
+            g.attrs["encoding-type"] = "csc_matrix"
+            d = f["layers"].create_group("skip_df")
+            d.attrs["encoding-type"] = "dataframe"
+
+    yield [fa.name, fb.name]
+
+    os.remove(fa.name)
+    os.remove(fb.name)
+
+
+@pytest.fixture(scope="module")
 def dummy_h5ad_empty_x():
     """A CSR h5ad with cells/genes but zero stored values (nnz == 0).
 

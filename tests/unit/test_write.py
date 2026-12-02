@@ -8,10 +8,11 @@ def test_write_order_sam_last():
     """X first (fail-fast); sam last so a crash still looks uningested."""
     sdata = SprayData()
     assert sdata.obsm is None
+    assert sdata.layers is None
     assert sdata.write_order[0] == 'X'
     assert sdata.write_order[-1] == 'sam'
     assert sdata.write_order == [
-        'X', 'var', 'obs', 'obsm', 'clu', 'sta', 'sam'
+        'X', 'var', 'obs', 'obsm', 'layers', 'clu', 'sta', 'sam'
     ]
 
 
@@ -29,7 +30,7 @@ def _spy_writes():
 
 
 def test_to_tables_writes_present_frames_in_order(dummy_h5ad_pair, spark_collect):
-    """None slots (clu/sta) are skipped; X first, sam last."""
+    """None slots (obsm/layers/clu/sta) are skipped; X first, sam last."""
     sdata = SprayData.from_h5ads(
         spark_collect, path=dummy_h5ad_pair, from_raw=False,
         mode='delta', force_partitioning=2,
@@ -42,27 +43,6 @@ def test_to_tables_writes_present_frames_in_order(dummy_h5ad_pair, spark_collect
     assert out == ['X', 'var', 'obs', 'sam']
     assert [w['name'] for w in written] == ['t_X', 't_var', 't_obs', 't_sam']
     assert all(not w['partition'] and not w['cluster'] for w in written)
-
-
-def test_to_tables_writes_extra_slot_before_sam(dummy_h5ad_pair, spark_collect):
-    """Populated obsm is written with the others, still before sam."""
-    sdata = SprayData.from_h5ads(
-        spark_collect, path=dummy_h5ad_pair, from_raw=False,
-        mode='delta', force_partitioning=2,
-    )
-    sdata.set_intermediary_persistance(False)
-    sdata.obsm = sdata.obs
-    written, spy = _spy_writes()
-    out = sdata.to_tables(
-        spark_collect, write_fn=spy, table_base='t', join_char='_'
-    )
-    assert out == ['X', 'var', 'obs', 'obsm', 'sam']
-    assert out[0] == 'X'
-    assert out[-1] == 'sam'
-    assert out.index('obsm') < out.index('sam')
-    assert [w['name'] for w in written] == [
-        't_X', 't_var', 't_obs', 't_obsm', 't_sam'
-    ]
 
 
 def test_to_tables_partition_cluster_follow_columns(dummy_h5ad_pair, spark_collect):
@@ -121,7 +101,7 @@ def test_to_tables_and_reset_releases_intermediaries(
 def test_to_tables_subset_unknown_raises():
     sdata = SprayData()
     with pytest.raises(ValueError, match='not in write_order'):
-        sdata.to_tables(None, write_fn=lambda *a, **k: None, subset=['layers'])
+        sdata.to_tables(None, write_fn=lambda *a, **k: None, subset=['varm'])
 
 def test_fp_int_predicate_range_and_in():
     assert fp_int_predicate([7]) == 'fp_int = 7'

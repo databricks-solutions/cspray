@@ -74,6 +74,34 @@ def processed_obsm_h5ad(census_slice_h5ads):
     """
     yield census_slice_h5ads['processed']
 
+
+@pytest.fixture(scope="session")
+def census_csr_layers_source_h5ad():
+    """CELLxGENE source with a CSR ``/layers`` group."""
+    path = "/tmp/census_csr_layers.h5ad"
+    if os.path.exists(path):
+        os.remove(path)
+    cellxgene_census.download_source_h5ad(
+        dataset_id='bdd109f1-ca27-45dc-bb9f-473008449428',
+        to_path=path,
+        census_version="2025-01-30",
+        progress_bar=False,
+    )
+    yield path
+    if os.path.exists(path):
+        os.remove(path)
+
+
+@pytest.fixture(scope="session")
+def processed_csr_layers_h5ad(census_csr_layers_source_h5ad):
+    """500-cell processed slice; ``/layers`` CSR kept. Not ``raw.to_adata()``."""
+    adata = sc.read_h5ad(census_csr_layers_source_h5ad)
+    processed = adata[:500, :].copy()
+    processed_file = tempfile.NamedTemporaryFile(delete=False, suffix=".h5ad")
+    processed.write(processed_file.name)
+    yield processed_file.name
+    os.remove(processed_file.name)
+
 @pytest.fixture(scope="module")
 def scanpy_read_stage(downloaded_file):
     adata = sc.read_h5ad(
