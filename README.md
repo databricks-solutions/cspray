@@ -100,6 +100,7 @@ stats = cs.ingest.run(
     obs_metadata_columns='all',
     var_metadata_columns='all',
     obsm_keys='all',             # optional; default off
+    layer_keys='all',            # optional; default off
     create_if_not_exists=True,   # first load if empty; ignored once tables exist
 )
 
