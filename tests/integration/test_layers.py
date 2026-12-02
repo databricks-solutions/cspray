@@ -45,34 +45,27 @@ def _from_h5ads(spark, path, **kw):
     )
 
 
-def test_layers_default_off_on_processed(processed_obsm_h5ad, spark_collect):
-    sdata = _from_h5ads(spark_collect, processed_obsm_h5ad)
-    sdata.set_intermediary_persistance(False)
-    assert sdata.layers is None
+def _assert_layers_match_scanpy(sdata, adata, keys, spark):
+    """Stored entries and values match Scanpy. Compare in Spark; do not collect the table.
 
-
-def test_layers_matches_scanpy_processed(processed_obsm_h5ad, spark_collect):
-    """Every stored nnz equals Scanpy. Compare in Spark; do not collect the table."""
-    path = processed_obsm_h5ad
-    adata = sc.read_h5ad(path)
-    expect_keys = _readable_layer_keys(adata)
-    if not expect_keys:
-        pytest.skip("census processed slice has no CSR/dense layers under the guard")
-
-    sdata = _from_h5ads(spark_collect, path, layer_keys='all')
-    sdata.set_intermediary_persistance(False)
-    assert sdata.layers is not None
+    Sparse: row count is ``.nnz`` (includes stored zeros), not
+    ``count_nonzero`` of the dense matrix. After dropping those zeros the
+    remaining count is ``count_nonzero``. Dense: stored count is already
+    ``count_nonzero``.
+    """
     got_keys = {r.key for r in sdata.layers.select('key').distinct().collect()}
-    assert got_keys == set(expect_keys)
-
-    for key in expect_keys:
+    assert got_keys == set(keys)
+    for key in keys:
         raw = adata.layers[key]
-        if sparse.issparse(raw):
+        is_sparse = sparse.issparse(raw)
+        if is_sparse:
             expected = raw.astype(np.float32).toarray()
+            n_stored = int(raw.nnz)
         else:
             expected = np.asarray(raw, dtype=np.float32)
-        n_expect = int(np.count_nonzero(expected))
-        bc = spark_collect.sparkContext.broadcast(expected)
+            n_stored = int(np.count_nonzero(expected))
+        n_logical = int(np.count_nonzero(expected))
+        bc = spark.sparkContext.broadcast(expected)
         atol = 1e-5
         rtol = 1e-5
 
@@ -84,6 +77,7 @@ def test_layers_matches_scanpy_processed(processed_obsm_h5ad, spark_collect):
                     yield pd.DataFrame({
                         'n': np.array([0], dtype=np.int64),
                         'n_bad': np.array([0], dtype=np.int64),
+                        'n_nz': np.array([0], dtype=np.int64),
                     })
                     continue
                 ci = pdf['cell_idx'].to_numpy(dtype=np.int64)
@@ -97,14 +91,57 @@ def test_layers_matches_scanpy_processed(processed_obsm_h5ad, spark_collect):
                 yield pd.DataFrame({
                     'n': np.array([len(pdf)], dtype=np.int64),
                     'n_bad': np.array([n_bad], dtype=np.int64),
+                    'n_nz': np.array([int(np.count_nonzero(val))], dtype=np.int64),
                 })
 
         stats = (
             sdata.layers.filter(F.col('key') == key)
             .select('cell_idx', 'gene_idx', 'expression')
-            .mapInPandas(_cmp, schema='n long, n_bad long')
+            .mapInPandas(_cmp, schema='n long, n_bad long, n_nz long')
         )
-        n, n_bad = stats.agg(F.sum('n'), F.sum('n_bad')).collect()[0]
+        n, n_bad, n_nz = stats.agg(
+            F.sum('n'), F.sum('n_bad'), F.sum('n_nz'),
+        ).collect()[0]
         bc.unpersist()
         assert n_bad == 0, f"{key}: {n_bad} values differ from scanpy"
-        assert n == n_expect, f"{key}: stored {n} nnz, scanpy {n_expect}"
+        assert n == n_stored, f"{key}: stored {n}, scanpy.nnz {n_stored}"
+        assert n_nz == n_logical, (
+            f"{key}: nonzero {n_nz}, scanpy count_nonzero {n_logical}"
+        )
+
+
+def test_layers_default_off_on_processed(processed_obsm_h5ad, spark_collect):
+    sdata = _from_h5ads(spark_collect, processed_obsm_h5ad)
+    sdata.set_intermediary_persistance(False)
+    assert sdata.layers is None
+
+
+def test_layers_matches_scanpy_processed(processed_obsm_h5ad, spark_collect):
+    """Dense Census layer (``scvi_normalized``) vs Scanpy."""
+    path = processed_obsm_h5ad
+    adata = sc.read_h5ad(path)
+    expect_keys = _readable_layer_keys(adata)
+    if not expect_keys:
+        pytest.skip("census processed slice has no CSR/dense layers under the guard")
+
+    sdata = _from_h5ads(spark_collect, path, layer_keys='all')
+    sdata.set_intermediary_persistance(False)
+    assert sdata.layers is not None
+    _assert_layers_match_scanpy(sdata, adata, expect_keys, spark_collect)
+
+
+def test_layers_matches_scanpy_csr(processed_csr_layers_h5ad, spark_collect):
+    """CSR Census ``/layers`` vs Scanpy. Dummy files are not this encoding."""
+    path = processed_csr_layers_h5ad
+    adata = sc.read_h5ad(path)
+    expect_keys = _readable_layer_keys(adata)
+    csr_keys = [
+        k for k in expect_keys if sparse.isspmatrix_csr(adata.layers[k])
+    ]
+    if not csr_keys:
+        pytest.skip("census csr-layer slice has no CSR /layers under the guard")
+
+    sdata = _from_h5ads(spark_collect, path, layer_keys='all')
+    sdata.set_intermediary_persistance(False)
+    assert sdata.layers is not None
+    _assert_layers_match_scanpy(sdata, adata, expect_keys, spark_collect)
