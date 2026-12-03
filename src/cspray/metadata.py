@@ -53,10 +53,11 @@ for a full metadata refresh; bronze, including ``X``, stays. You do
 not reingest.
 
 Dest column names are whatever ``_safe_column_name`` / ``_unique_column_name``
-produced when dest was written (``orig.ident`` becomes ``orig_ident``, and so
-on). Daily updates fill those columns; they do not rename them. If you upgrade
-to a version where those helpers changed, drop dest metadata tables and let
-the next ``run`` recreate them.
+produced when dest was written (``orig.ident`` becomes ``orig_ident``; a
+second key whose sanitised name matches an existing column ignoring case
+gets ``_2``). Daily updates fill those columns; they do not rename them. If
+you upgrade to a version where those helpers changed, drop dest metadata
+tables and let the next ``run`` recreate them.
 
 The sample functions mirror those paths (``promote_sample_suggested`` supports
 ``dry_run``), or ride along with the obs/var pass via
@@ -193,15 +194,49 @@ def _safe_column_name(name: str) -> str:
 
 
 def _unique_column_name(name: str, taken: set) -> str:
-    """Sanitise ``name`` and suffix ``_2``, ``_3``, ... on collision."""
+    """Sanitise ``name`` and suffix ``_2``, ``_3``, ... on collision.
+
+    Collision is case-insensitive. Spark's analyzer (``spark.sql.caseSensitive``
+    off) treats ``Intron_inclusion`` and ``intron_inclusion`` as one identifier,
+    so an exact-string ``taken`` check is not enough to keep ``select`` / write
+    from failing with ``AMBIGUOUS_REFERENCE``.
+    """
     base = _safe_column_name(name)
+    taken_l = {t.lower() for t in taken}
     out = base
     i = 2
-    while out in taken:
+    while out.lower() in taken_l:
         out = f"{base}_{i}"
         i += 1
     taken.add(out)
     return out
+
+
+def _drop_spark_case_collisions(plan, prefix: str = ""):
+    """Keep the first key per Spark identifier ignoring case.
+
+    Later keys stay in the payload. Explicit ``promote(keys=...)`` still
+    uniquifies with ``_2`` so a write does not emit two aliases Spark treats
+    as one name.
+    """
+    if plan is None or plan.empty:
+        return plan
+    parts = []
+    for _, group in plan.groupby("which", sort=False):
+        seen = {}
+        keep = []
+        for idx, row in group.iterrows():
+            ident = _safe_column_name(f"{prefix}{row['key']}").lower()
+            if ident in seen:
+                _warn_skip_promote(
+                    row["key"],
+                    f"Spark name collides ignoring case with {seen[ident]!r}",
+                )
+                continue
+            seen[ident] = row["key"]
+            keep.append(idx)
+        parts.append(group.loc[keep])
+    return pd.concat(parts).reset_index(drop=True)
 
 
 def _warn_skip_promote(key: str, reason: str) -> None:
@@ -903,6 +938,7 @@ def promote_sample_suggested(
     plan["dtype"] = plan.apply(_resolve, axis=1) if not plan.empty else []
     plan.insert(0, "which", "sample")
     plan = plan[["which", "key", "dtype", "suggested_action"]]
+    plan = _drop_spark_case_collisions(plan, prefix=prefix)
 
     if verbose or dry_run:
         if plan.empty:
@@ -1380,6 +1416,7 @@ def promote_suggested(
     plan = pd.concat(plans, ignore_index=True) if plans else pd.DataFrame(
         columns=["which", "key", "dtype", "suggested_action"]
     )
+    plan = _drop_spark_case_collisions(plan, prefix=prefix)
 
     if verbose or dry_run:
         if plan.empty:
