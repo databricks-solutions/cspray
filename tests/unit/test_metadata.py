@@ -168,7 +168,7 @@ def test_promote_suggested_with_promote_sam(dummy_h5ad_pair, spark_collect):
 
 def test_promote_json_path_helpers():
     """JSONPath quoting and Spark identifier sanitising used by promotion."""
-    from cspray.metadata import _json_path, _safe_column_name
+    from cspray.metadata import _json_path, _safe_column_name, _unique_column_name
 
     assert _json_path("orig.ident") == "$['orig.ident']"
     assert _json_path("cell type") == "$['cell type']"
@@ -179,6 +179,16 @@ def test_promote_json_path_helpers():
     assert _safe_column_name("orig.ident") == "orig_ident"
     assert _safe_column_name("cell type") == "cell_type"
     assert _safe_column_name("2bad") == "_2bad"
+
+    taken = set()
+    assert _unique_column_name("orig.ident", taken) == "orig_ident"
+    assert _unique_column_name("orig_ident", taken) == "orig_ident_2"
+    taken = set()
+    assert _unique_column_name("Intron_inclusion", taken) == "Intron_inclusion"
+    assert _unique_column_name("intron_inclusion", taken) == "intron_inclusion_2"
+    taken = set()
+    assert _unique_column_name("cell_type", taken) == "cell_type"
+    assert _unique_column_name("CellType", taken) == "CellType"
 
 
 def test_promote_keys_with_dots(spark_collect, tmp_path):
@@ -240,6 +250,122 @@ def test_promote_keys_with_dots(spark_collect, tmp_path):
     var = sdata.var.select("gene_id", "gene_biotype").toPandas().set_index("gene_id")
     assert var.loc["g0", "gene_biotype"] == "protein_coding"
     assert var.loc["g1", "gene_biotype"] == "lncRNA"
+
+
+def _write_case_collision_h5ad(path):
+    """One file with payload keys that differ only by case on obs, var, and sample."""
+    import anndata as ad
+    from scipy.sparse import csr_matrix
+
+    adata = ad.AnnData(
+        X=csr_matrix(np.arange(8, dtype="float32").reshape(2, 4)),
+        obs=pd.DataFrame({
+            "Intron_inclusion": pd.Categorical(["inc", "exc"]),
+            "intron_inclusion": pd.Categorical(["inc", "exc"]),
+            "Tissue": ["lung", "lung"],
+            "tissue": ["lung", "lung"],
+        }, index=["c0", "c1"]),
+        var=pd.DataFrame({
+            "Gene_biotype": ["protein_coding", "lncRNA", "protein_coding", "lncRNA"],
+            "gene_biotype": ["protein_coding", "lncRNA", "protein_coding", "lncRNA"],
+        }, index=["g0", "g1", "g2", "g3"]),
+    )
+    adata.write(path)
+
+
+def _assert_spark_ids_unique(columns):
+    lower = [c.lower() for c in columns]
+    assert len(lower) == len(set(lower)), list(columns)
+
+
+def test_promote_suggested_case_collision_write(spark_collect, tmp_path):
+    """Auto-promote keeps one key per Spark identifier ignoring case, and write
+    does not fail with AMBIGUOUS_REFERENCE (Spark caseSensitive=false).
+    """
+    spark_collect.conf.set("spark.sql.caseSensitive", "false")
+    path = str(tmp_path / "case_collision.h5ad")
+    _write_case_collision_h5ad(path)
+
+    sdata = SprayData.from_h5ads(
+        spark_collect, path=[path], from_raw=False, mode="delta",
+        obs_metadata_columns="all", var_metadata_columns="all",
+        metadata_variant=False, force_partitioning=1,
+    )
+    sdata.set_intermediary_persistance(False)
+
+    plan = cs.md.promote_suggested(
+        sdata, which="both", promote_sam=True, dry_run=True, verbose=False,
+        profile_kwargs={"max_categorical": 3},
+    )
+    by_target = {w: set(g["key"]) for w, g in plan.groupby("which")}
+    assert "Intron_inclusion" in by_target["obs"]
+    assert "intron_inclusion" not in by_target["obs"]
+    assert "Tissue" in by_target["sample"]
+    assert "tissue" not in by_target["sample"]
+    assert "Gene_biotype" in by_target["var"]
+    assert "gene_biotype" not in by_target["var"]
+
+    cs.md.promote_suggested(
+        sdata, which="both", promote_sam=True, verbose=False,
+        profile_kwargs={"max_categorical": 3},
+    )
+    _assert_spark_ids_unique(sdata.obs.columns)
+    _assert_spark_ids_unique(sdata.var.columns)
+    _assert_spark_ids_unique(sdata.sam.columns)
+    assert "Intron_inclusion" in sdata.obs.columns
+    assert "intron_inclusion" not in sdata.obs.columns
+    assert "Tissue" in sdata.sam.columns
+    assert "tissue" not in sdata.sam.columns
+    assert "Gene_biotype" in sdata.var.columns
+    payload = json.loads(
+        sdata.obs.select("obs_data").limit(1).toPandas()["obs_data"].iloc[0]
+    )
+    assert "intron_inclusion" in payload
+
+    dest = str(tmp_path / "dest")
+    sdata.to_tables_and_reset(
+        spark_collect, table_base=dest, join_char="/",
+        subset=["obs", "var", "sam"],
+    )
+    assert "Intron_inclusion" in sdata.obs.columns
+    obs = sdata.obs.select("cell_barcode", "Intron_inclusion").toPandas().set_index(
+        "cell_barcode"
+    )
+    assert obs.loc["c0", "Intron_inclusion"] == "inc"
+    assert sdata.sam.select("Tissue").toPandas()["Tissue"].iloc[0] == "lung"
+
+
+def test_promote_explicit_case_collision_uniquifies(spark_collect, tmp_path):
+    """Explicit promote of both spellings suffixes the second name and still writes."""
+    spark_collect.conf.set("spark.sql.caseSensitive", "false")
+    path = str(tmp_path / "case_collision.h5ad")
+    _write_case_collision_h5ad(path)
+
+    sdata = SprayData.from_h5ads(
+        spark_collect, path=[path], from_raw=False, mode="delta",
+        obs_metadata_columns="all", var_metadata_columns="all",
+        metadata_variant=False, force_partitioning=1,
+    )
+    sdata.set_intermediary_persistance(False)
+
+    cs.md.promote(
+        sdata, ["Intron_inclusion", "intron_inclusion"], which="obs",
+    )
+    _assert_spark_ids_unique(sdata.obs.columns)
+    assert "Intron_inclusion" in sdata.obs.columns
+    assert "intron_inclusion_2" in sdata.obs.columns
+    assert "intron_inclusion" not in sdata.obs.columns
+
+    dest = str(tmp_path / "dest")
+    sdata.to_tables_and_reset(
+        spark_collect, table_base=dest, join_char="/",
+        subset=["obs", "var", "sam"],
+    )
+    obs = sdata.obs.select(
+        "cell_barcode", "Intron_inclusion", "intron_inclusion_2",
+    ).toPandas().set_index("cell_barcode")
+    assert obs.loc["c0", "Intron_inclusion"] == "inc"
+    assert obs.loc["c0", "intron_inclusion_2"] == "inc"
 
 
 def test_metadata_promote_suggested(dummy_h5ad_pair, spark_collect):
