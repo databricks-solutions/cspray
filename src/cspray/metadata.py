@@ -52,12 +52,32 @@ no-op if ingest wrote nothing). Drop dest ``obs`` / ``var`` / ``sam``
 for a full metadata refresh; bronze, including ``X``, stays. You do
 not reingest.
 
-Dest column names are whatever ``_safe_column_name`` / ``_unique_column_name``
-produced when dest was written (``orig.ident`` becomes ``orig_ident``; a
-second key whose sanitised name matches an existing column ignoring case
-gets ``_2``). Daily updates fill those columns; they do not rename them. If
-you upgrade to a version where those helpers changed, drop dest metadata
-tables and let the next ``run`` recreate them.
+Dest column names are Spark/UC-safe identifiers, not the raw payload keys.
+``_safe_column_name`` replaces non-alphanumeric characters with ``_``
+(``orig.ident`` → ``orig_ident``) and prefixes a leading digit. Spark
+(``spark.sql.caseSensitive`` off, Databricks default) then treats names
+that differ only by case as **one** identifier, so
+``Intron_inclusion`` and ``intron_inclusion`` cannot both be columns
+(``AMBIGUOUS_REFERENCE`` on write). Auto-promote
+(``promote_suggested``, ``run(..., suggested=True)``) keeps **one** key
+per Spark name (first in the plan: higher coverage, then name) and prints
+``promote: skipping ... collides ignoring case``. The other spelling stays
+in the JSON payload; its values are **not** copied into dest. A later file
+that only has the skipped spelling gets null on that dest column. Daily
+matching is exact ``_safe_column_name`` only — dest is not filled from a
+different case spelling. ``profile`` still lists both keys
+(``possible_alias``); use ``dry_run=True`` and edit the plan to pick the
+other spelling as the dest name. Explicit ``promote(keys=...)`` of both
+spellings suffixes the second dest name with ``_2`` via
+``_unique_column_name`` (still no merge). ``cell_type`` vs ``CellType``
+are different Spark names (underscore) and can both land. ``age`` vs
+``donor_age`` is not this rule and is not merged. Coalescing case-only
+aliases into one dest column, and reporting when those keys disagree on
+type or value, is not in 2.0.0; provisionally planned after that release
+(with the dest type-conflict report; the job should still not fail).
+Daily updates fill existing dest columns; they do not rename them. If you
+upgrade to a version where sanitise / uniquify changed, drop dest
+metadata tables and let the next ``run`` recreate them.
 
 The sample functions mirror those paths (``promote_sample_suggested`` supports
 ``dry_run``), or ride along with the obs/var pass via
@@ -215,9 +235,9 @@ def _unique_column_name(name: str, taken: set) -> str:
 def _drop_spark_case_collisions(plan, prefix: str = ""):
     """Keep the first key per Spark identifier ignoring case.
 
-    Later keys stay in the payload. Explicit ``promote(keys=...)`` still
-    uniquifies with ``_2`` so a write does not emit two aliases Spark treats
-    as one name.
+    Later keys stay in the payload; their values are not coalesced into the
+    kept column. Explicit ``promote(keys=...)`` still uniquifies with ``_2``
+    so a write does not emit two aliases Spark treats as one name.
     """
     if plan is None or plan.empty:
         return plan
@@ -917,6 +937,11 @@ def promote_sample_suggested(
     -------
     SprayData or pandas.DataFrame
         ``sdata``, or the plan when ``dry_run=True``.
+
+    Notes
+    -----
+    Same case-fold rule as :func:`promote_suggested`: one ``sam`` column per
+    Spark identifier ignoring case; skipped keys stay on obs payload.
     """
     report = profile_sample(sdata, verbose=False)
     if keys is None:
@@ -1375,6 +1400,16 @@ def promote_suggested(
         The updated ``sdata`` (when applied), or the plan DataFrame (when
         ``dry_run=True``).
 
+    Notes
+    -----
+    Spark (``spark.sql.caseSensitive`` off) treats dest names that differ
+    only by case as one identifier. This function keeps the first such key
+    in plan order and skips the rest (printed as ``promote: skipping ...``).
+    Skipped values stay in the payload; they are not merged into dest.
+    ``cell_type`` / ``CellType`` are different Spark names and can both
+    land. Pass both case spellings to :func:`promote` if you want two
+    columns (the second is suffixed ``_2``).
+
     See Also
     --------
     profile : the read-only report this builds on.
@@ -1471,10 +1506,12 @@ def run(
       again with ``create_if_not_exists=True``. You do not reingest.
 
     Daily updates match dest columns to payload keys with
-    ``_safe_column_name`` (``orig.ident`` → ``orig_ident``). If you upgrade
-    to a version where ``_safe_column_name`` or ``_unique_column_name``
-    changed how keys become dest columns, drop dest metadata tables and let
-    the next run recreate them — bronze stays put.
+    ``_safe_column_name`` (``orig.ident`` → ``orig_ident``), exact name
+    only. A dest column ``Intron_inclusion`` is not filled from payload
+    ``intron_inclusion``. If you upgrade to a version where
+    ``_safe_column_name`` or ``_unique_column_name`` changed how keys
+    become dest columns, drop dest metadata tables and let the next run
+    recreate them — bronze stays put.
 
     Parameters
     ----------
